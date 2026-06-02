@@ -1,0 +1,137 @@
+#include "mbed.h"
+#include "SSD1306.h"
+#include "MFRC522.h"
+
+#include "Buttons4.h"
+#include "Buzzer.h"
+#include "UidStore.h"
+#include "DoorUi.h"
+#include "Uids.h"
+#include "SG90Servo.h"
+
+// OLED I2C pins
+static const PinName PIN_I2C_SDA = D4;
+static const PinName PIN_I2C_SCL = D5;
+
+// RC522 SPI pins
+static const PinName PIN_SPI_MOSI = D11;
+static const PinName PIN_SPI_MISO = D12;
+static const PinName PIN_SPI_SCK  = D13;
+static const PinName PIN_RC522_CS = A3;
+static const PinName PIN_RC522_RST= A2;
+
+// Buttons (active-low)
+static const PinName PIN_BTN_UP   = D2;
+static const PinName PIN_BTN_DOWN = D3;
+static const PinName PIN_BTN_OK   = D9;
+static const PinName PIN_BTN_BACK = D10;
+
+// Buzzer
+static const PinName PIN_BUZZER   = D0;
+static const PinName PIN_SERVO = D1; 
+
+// ---------------------------------------------------------
+
+// Admin UID (4 bytes) - FILL THIS IN
+static const Uid4 ADMIN_UID = { { 0xFC, 0xBF, 0x2C, 0x06 } };
+
+static Uid4 read_uid4_from_driver(MFRC522 &rfid, bool &ok)
+{
+    ok = false;
+
+    if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+        return Uid4{};
+    }
+
+    if (rfid.uid.size < 4) {
+        rfid.PICC_HaltA();
+        rfid.PCD_StopCrypto1();
+        return Uid4{};
+    }
+
+    Uid4 u = uid4_from_bytes(rfid.uid.uidByte);
+
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+
+    ok = true;
+    return u;
+}
+
+int main()
+{
+    // OLED
+    SSD1306 oled(PIN_I2C_SDA, PIN_I2C_SCL, 0x3C);
+    oled.init();
+
+    // Buttons
+    Buttons4 buttons(PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_OK, PIN_BTN_BACK, 30ms);
+
+    // Buzzer
+    Buzzer buzzer(PIN_BUZZER, true);
+    buzzer.off();
+   
+
+    // Flash UID store
+    UidStore store;
+    const bool store_ok = store.init();
+
+    // UI
+    DoorUi ui(oled, buttons, store);
+    ui.show_idle();
+
+    // RFID
+    MFRC522 rfid(PIN_SPI_MOSI, PIN_SPI_MISO, PIN_SPI_SCK, PIN_RC522_CS, PIN_RC522_RST);
+    rfid.PCD_Init();
+    //Servo
+    SG90Servo servo(PIN_SERVO);
+    const float SERVO_INITIAL = 0.0f; // choose your “locked” position
+    servo.write_deg(SERVO_INITIAL);
+
+    if (!store_ok) {
+        // If flash init failed, warn once
+        // (still allow access check in RAM view of store, but it may be empty)
+        // Keep it simple:
+        // ui will continue to run
+    }
+
+    while (true) {
+        buttons.update();
+        ui.tick_with_admin_return();
+
+        bool got = false;
+        Uid4 uid = read_uid4_from_driver(rfid, got);
+        if (!got) {
+            ThisThread::sleep_for(50ms);
+            continue;
+        }
+
+        // ADMIN card -> enter admin menu
+        if (uid == ADMIN_UID) {
+            ui.enter_admin();
+            ThisThread::sleep_for(300ms); // simple anti-retrigger
+            continue;
+        }
+
+        // If UI is waiting for card in admin flow, handle add/delete
+        if (ui.mode() == DoorUi::Mode::AddWaitCard || ui.mode() == DoorUi::Mode::DelWaitCard) {
+            ui.on_card_presented_admin(ADMIN_UID, uid);
+            ThisThread::sleep_for(300ms);
+            continue;
+        }
+
+        // Normal access flow
+        if (store.contains(uid)) {
+            ui.show_access_approved();
+            buzzer.short_buzz();
+            servo.write_deg(90.0f);
+            ThisThread::sleep_for(3s);
+            servo.write_deg(SERVO_INITIAL);
+        } else {
+            ui.show_access_denied();
+            buzzer.long_buzz();
+        }
+
+        ThisThread::sleep_for(300ms); // anti-retrigger
+    }
+}
